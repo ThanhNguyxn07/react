@@ -812,68 +812,6 @@ function wakeChunkIfInitialized<T>(
     case INITIALIZED:
       wakeChunk(response, resolveListeners, chunk.value, chunk);
       break;
-    case BLOCKED:
-      // It is possible that we're blocked on our own chunk if it's a cycle.
-      // Before adding back the listeners to the chunk, let's check if it would
-      // result in a cycle.
-      for (let i = 0; i < resolveListeners.length; i++) {
-        const listener = resolveListeners[i];
-        if (typeof listener !== 'function') {
-          const reference: InitializationReference = listener;
-          const cyclicHandler = resolveBlockedCycle(chunk, reference);
-          if (cyclicHandler !== null) {
-            // This reference points back to this chunk. We can resolve the cycle by
-            // using the value from that handler.
-            fulfillReference(response, reference, cyclicHandler.value, chunk);
-            resolveListeners.splice(i, 1);
-            i--;
-            if (rejectListeners !== null) {
-              const rejectionIdx = rejectListeners.indexOf(reference);
-              if (rejectionIdx !== -1) {
-                rejectListeners.splice(rejectionIdx, 1);
-              }
-            }
-            // The status might have changed after fulfilling the reference.
-            switch ((chunk as SomeChunk<T>).status) {
-              case INITIALIZED:
-                const initializedChunk: InitializedChunk<T> = chunk as any;
-                wakeChunk(
-                  response,
-                  resolveListeners,
-                  initializedChunk.value,
-                  initializedChunk,
-                );
-                return;
-              case ERRORED:
-                if (rejectListeners !== null) {
-                  rejectChunk(response, rejectListeners, chunk.reason);
-                }
-                return;
-            }
-          }
-        }
-      }
-    // Fallthrough
-    case PENDING:
-      if (chunk.value) {
-        for (let i = 0; i < resolveListeners.length; i++) {
-          chunk.value.push(resolveListeners[i]);
-        }
-      } else {
-        chunk.value = resolveListeners;
-      }
-
-      if (chunk.reason) {
-        if (rejectListeners) {
-          for (let i = 0; i < rejectListeners.length; i++) {
-            chunk.reason.push(rejectListeners[i]);
-          }
-        }
-      } else {
-        chunk.reason = rejectListeners;
-      }
-
-      break;
     case ERRORED:
       if (rejectListeners) {
         rejectChunk(response, rejectListeners, chunk.reason);
@@ -1055,9 +993,9 @@ function resolveModelChunk<T>(
     // This is unfortunate that we're reading this eagerly if
     // we already have listeners attached since they might no
     // longer be rendered or might not be the highest pri.
-    initializeModelChunk(resolvedChunk);
-    // The status might have changed after initialization.
-    wakeChunkIfInitialized(response, chunk, resolveListeners, rejectListeners);
+    // The listeners stay on the chunk during the parse. If the chunk stays
+    // blocked, they are woken when it is initialized later.
+    initializeModelChunk(resolvedChunk, resolveListeners, rejectListeners);
   }
 }
 
@@ -1246,9 +1184,13 @@ function initializeDebugChunk(
 // Moves a chunk to BLOCKED and makes it the chunk being initialized, before its
 // model is parsed or built. The caller saves `initializingHandler` and
 // `initializingChunk` before this and restores them once the chunk is complete.
+// The listeners stay on the chunk while its value is parsed or built. If the
+// chunk stays blocked, they are woken when it is initialized later.
 function beginChunkInitialization<T>(
   response: Response,
   chunk: ResolvedModelChunk<T> | PendingChunk<T> | PendingWeakChunk<T>,
+  resolveListeners: null | Array<InitializationReference | (T => mixed)>,
+  rejectListeners: null | Array<InitializationReference | (mixed => mixed)>,
 ): BlockedChunk<T> {
   initializingHandler = null;
 
@@ -1257,8 +1199,8 @@ function beginChunkInitialization<T>(
   // while parsing the model. Such as in a cyclic reference.
   const cyclicChunk: BlockedChunk<T> = chunk as any;
   cyclicChunk.status = BLOCKED;
-  cyclicChunk.value = null;
-  cyclicChunk.reason = null;
+  cyclicChunk.value = resolveListeners;
+  cyclicChunk.reason = rejectListeners;
 
   if ((enableProfilerTimer && enableComponentPerformanceTrack) || __DEV__) {
     initializingChunk = cyclicChunk;
@@ -1382,22 +1324,38 @@ function completeChunkInitialization<T>(
   initializeBlockedChunk(response, cyclicChunk, value, null);
 }
 
-function initializeModelChunk<T>(chunk: ResolvedModelChunk<T>): void {
+function initializeModelChunk<T>(
+  chunk: ResolvedModelChunk<T>,
+  resolveListeners: null | Array<InitializationReference | (T => mixed)> = null,
+  rejectListeners: null | Array<
+    InitializationReference | (mixed => mixed),
+  > = null,
+): void {
   const prevHandler = initializingHandler;
   const prevChunk = initializingChunk;
 
   const resolvedModel = chunk.value;
   const response = chunk.reason[RESPONSE_SYMBOL];
 
-  const cyclicChunk = beginChunkInitialization(response, chunk);
+  const cyclicChunk = beginChunkInitialization(
+    response,
+    chunk,
+    resolveListeners,
+    rejectListeners,
+  );
 
   try {
     const value: T = parseModel(response, resolvedModel);
     completeChunkInitialization(response, cyclicChunk, value);
   } catch (error) {
-    const erroredChunk: ErroredChunk<T> = chunk as any;
-    erroredChunk.status = ERRORED;
-    erroredChunk.reason = error;
+    if ((cyclicChunk as SomeChunk<T>).status === BLOCKED) {
+      // Also rejects the listeners, which are on the chunk.
+      triggerErrorOnChunk(response, cyclicChunk, error);
+    } else {
+      const erroredChunk: ErroredChunk<T> = chunk as any;
+      erroredChunk.status = ERRORED;
+      erroredChunk.reason = error;
+    }
   } finally {
     initializingHandler = prevHandler;
     if ((enableProfilerTimer && enableComponentPerformanceTrack) || __DEV__) {
@@ -1413,8 +1371,6 @@ export type RowInitialization = {
   // What the chunk was before the row began, to restore if it aborts.
   prevStatus: typeof PENDING | typeof PENDING_WEAK,
   id: number,
-  resolveListeners: null | Array<InitializationReference | (any => mixed)>,
-  rejectListeners: null | Array<InitializationReference | (mixed => mixed)>,
   prevHandler: null | InitializationHandler,
   prevChunk: null | BlockedChunk<any>,
   // Set by `failRow` when a step of the build threw. The row then errors at
@@ -1451,16 +1407,19 @@ export function beginRow(
   } else {
     return null;
   }
-  const resolveListeners = chunk.value;
-  const rejectListeners = chunk.reason;
   const prevHandler = initializingHandler;
   const prevChunk = initializingChunk;
   return {
-    chunk: beginChunkInitialization(response, chunk as any),
+    // The listeners the chunk already has stay on it during the build, as
+    // they do during a parse.
+    chunk: beginChunkInitialization(
+      response,
+      chunk as any,
+      chunk.value,
+      chunk.reason,
+    ),
     prevStatus,
     id,
-    resolveListeners,
-    rejectListeners,
     prevHandler,
     prevChunk,
     errored: false,
@@ -1477,9 +1436,9 @@ export function failRow(row: RowInitialization, error: mixed): void {
   }
 }
 
-// Ends a row begun with `beginRow`, given the value the caller built. Listeners
-// that were waiting on the row before it began are woken the way
-// `resolveModelChunk` wakes them.
+// Ends a row begun with `beginRow`, given the value the caller built. The row
+// is completed the way a parsed model is, and its listeners are woken when it
+// is initialized.
 export function endRow(
   weakResponse: WeakResponse,
   streamState: StreamState,
@@ -1509,31 +1468,10 @@ export function endRow(
       initializingChunk = row.prevChunk;
     }
   }
-  if (row.resolveListeners !== null) {
-    wakeChunkIfInitialized(
-      response,
-      chunk,
-      row.resolveListeners,
-      row.rejectListeners,
-    );
-  }
   if (__DEV__) {
     // After the listeners, like the listener `resolveModelChunk` adds.
     resolveChunkDebugInfo(response, streamState, chunk);
   }
-}
-
-function concatListeners<L>(
-  first: null | Array<L>,
-  second: null | Array<L>,
-): null | Array<L> {
-  if (first === null) {
-    return second;
-  }
-  if (second === null) {
-    return first;
-  }
-  return first.concat(second);
 }
 
 // Abandons a row begun with `beginRow` whose build threw. The row goes back to
@@ -1554,10 +1492,9 @@ export function abortRow(
   if (chunk.status !== BLOCKED) {
     return;
   }
+  // The listeners are still on the chunk. They wait for the next row.
   const pendingChunk: PendingChunk<any> | PendingWeakChunk<any> = chunk as any;
   pendingChunk.status = row.prevStatus as any;
-  pendingChunk.value = concatListeners(row.resolveListeners, chunk.value);
-  pendingChunk.reason = concatListeners(row.rejectListeners, chunk.reason);
   const response = unwrapWeakResponse(weakResponse);
   if (row.prevStatus === PENDING) {
     // `beginRow` released it. Retain the Response again while it waits.
