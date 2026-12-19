@@ -751,7 +751,7 @@ function wakeChunk<T>(
     if (typeof listener === 'function') {
       listener(value);
     } else {
-      fulfillReference(response, listener, value, chunk, 1);
+      fulfillReference(response, listener, value, 1);
     }
   }
 
@@ -1056,11 +1056,11 @@ type InitializationReference = {
     key: string,
   ) => any,
   path: Array<string>,
+  // The chunk the reference waits for.
+  chunk: SomeChunk<any>,
   // If the path reached a slot that is not fulfilled yet, the reference waits
-  // for that slot. `pathIndex` is where to continue in `path`, and `chunk` is
-  // the chunk the path started from.
+  // for that slot. `pathIndex` is where to continue in `path`.
   pathIndex: number,
-  chunk: null | SomeChunk<any>,
   // The references whose paths wait for this one's slot.
   listeners: null | Array<InitializationReference>,
   // For a reference whose value is built by `map`, like a Map: the value that
@@ -1330,7 +1330,7 @@ function completeChunkInitialization<T>(
     }
     if (cyclic !== null) {
       for (let i = 0; i < cyclic.length; i++) {
-        fulfillReference(response, cyclic[i], value, cyclicChunk, 1);
+        fulfillReference(response, cyclic[i], value, 1);
       }
     }
   }
@@ -2123,7 +2123,6 @@ function fulfillReference(
   response: Response,
   reference: InitializationReference,
   value: any,
-  fulfilledChunk: SomeChunk<any>,
   index: number,
 ): void {
   const {handler, parentObject, key, map, path} = reference;
@@ -2208,7 +2207,6 @@ function fulfillReference(
         if (isUnfulfilledReference(slot)) {
           // Continue from here once the slot is fulfilled.
           reference.pathIndex = i + 1;
-          reference.chunk = fulfilledChunk;
           addSlotListener(slot, reference);
           return;
         }
@@ -2263,7 +2261,6 @@ function fulfillReference(
       if (pending !== null) {
         // Continue from here, at the end of the path, once it is.
         reference.pathIndex = path.length;
-        reference.chunk = fulfilledChunk;
         reference.input = value;
         addSlotListener(pending, reference);
         return;
@@ -2272,7 +2269,7 @@ function fulfillReference(
     }
 
     const mappedValue = map(response, value, parentObject, key);
-    fulfillReferenceSlot(response, reference, mappedValue, fulfilledChunk);
+    fulfillReferenceSlot(response, reference, mappedValue);
   } catch (error) {
     rejectReference(response, reference.handler, error);
     return;
@@ -2388,7 +2385,6 @@ function fulfillReferenceSlot(
   response: Response,
   reference: InitializationReference,
   value: any,
-  fulfilledChunk: SomeChunk<any>,
 ): void {
   const {handler, parentObject, key} = reference;
   assignReferenceSlot(reference, parentObject, value);
@@ -2404,7 +2400,7 @@ function fulfillReferenceSlot(
       // This reference is to a debug chunk, the owner or stack of an
       // element, whose debug info is not transferred.
     } else {
-      transferReferencedDebugInfo(handler.chunk, fulfilledChunk);
+      transferReferencedDebugInfo(handler.chunk, reference.chunk);
     }
   }
 
@@ -2419,7 +2415,6 @@ function fulfillReferenceSlot(
         waiter,
         // A reference that has finished its path continues with its input.
         waiter.input !== null ? waiter.input : value,
-        waiter.chunk as any,
         waiter.pathIndex,
       );
     }
@@ -2512,6 +2507,7 @@ function waitForReference<T>(
 
   const reference = createInitializationReference(
     addDependency(),
+    referencedChunk,
     parentObject,
     key,
     map,
@@ -2540,6 +2536,7 @@ function addDependency(): InitializationHandler {
 
 function createInitializationReference<T>(
   handler: InitializationHandler,
+  chunk: SomeChunk<any>,
   parentObject: Object,
   key: string,
   map: (response: Response, model: any, parentObject: Object, key: string) => T,
@@ -2553,8 +2550,8 @@ function createInitializationReference<T>(
     key,
     map,
     path,
+    chunk,
     pathIndex: 0,
-    chunk: null,
     listeners: null,
     input: null,
     inputIndex: 0,
@@ -2574,6 +2571,7 @@ function addReferenceListener(
     | HaltedChunk<any>,
   reference: InitializationReference,
 ): void {
+  reference.chunk = chunk;
   if (chunk.status === HALTED) {
     // A halted chunk never arrives, so this reference is never released.
     // TODO: Mark downstreams as halted too.
