@@ -2248,26 +2248,12 @@ function fulfillReference(
       break;
     }
 
-    if (
-      (map as any) !== createModel &&
-      (map as any) !== extractIterator &&
-      typeof value === 'object' &&
-      value !== null
-    ) {
-      // `map` reads its input. A Map, for example, copies its entries. So
-      // every slot of the input has to be fulfilled first. An iterator does
-      // not read its entries when it is created.
-      const pending = findPendingInput(reference, value);
-      if (pending !== null) {
-        // Continue from here, at the end of the path, once it is.
-        reference.pathIndex = path.length;
-        reference.input = value;
-        addSlotListener(pending, reference);
-        return;
-      }
-      reference.input = null;
+    if ((map as any) !== createModel) {
+      // `map` reads its input, so it is called once the input is complete.
+      reference.input = value;
+      constructReference(response, reference);
+      return;
     }
-
     const mappedValue = map(response, value, parentObject, key);
     fulfillReferenceSlot(response, reference, mappedValue);
   } catch (error) {
@@ -2278,6 +2264,51 @@ function fulfillReference(
   handler.deps--;
   initializeChunkIfUnblocked(response, handler);
 }
+
+function constructReference(
+  response: Response,
+  reference: InitializationReference,
+): void {
+  if (!waitForInputSlots(reference, reference.input)) {
+    return;
+  }
+  const input = reference.input;
+  reference.input = null;
+  fulfillReferenceSlot(
+    response,
+    reference,
+    reference.map(response, input, reference.parentObject, reference.key),
+  );
+  const handler = reference.handler;
+  handler.deps--;
+  initializeChunkIfUnblocked(response, handler);
+}
+
+function waitForInputSlots(
+  reference: InitializationReference,
+  input: any,
+): boolean {
+  if (
+    reference.map !== extractIterator &&
+    typeof input === 'object' &&
+    input !== null
+  ) {
+    // `map` reads its input. A Map, for example, copies its entries. So
+    // every slot of the input has to be fulfilled first. An iterator does
+    // not read its entries when it is created.
+    const pending = findPendingInput(reference, input);
+    if (pending !== null) {
+      reference.pathIndex = CONSTRUCT;
+      addSlotListener(pending, reference);
+      return false;
+    }
+  }
+  return true;
+}
+
+// The `pathIndex` of a reference that has finished its path and is waiting to
+// call `map`.
+const CONSTRUCT = -1;
 
 // Returns the first slot of `input` that is not fulfilled yet. A fulfilled
 // slot stays fulfilled, so the search continues from where the last one
@@ -2410,14 +2441,24 @@ function fulfillReferenceSlot(
     reference.listeners = null;
     for (let i = 0; i < waiters.length; i++) {
       const waiter = waiters[i];
-      fulfillReference(
-        response,
-        waiter,
-        // A reference that has finished its path continues with its input.
-        waiter.input !== null ? waiter.input : value,
-        waiter.pathIndex,
-      );
+      continueReference(response, waiter, value);
     }
+  }
+}
+
+function continueReference(
+  response: Response,
+  reference: InitializationReference,
+  value: any,
+): void {
+  if (reference.pathIndex === CONSTRUCT) {
+    try {
+      constructReference(response, reference);
+    } catch (error) {
+      rejectReference(response, reference.handler, error);
+    }
+  } else {
+    fulfillReference(response, reference, value, reference.pathIndex);
   }
 }
 
