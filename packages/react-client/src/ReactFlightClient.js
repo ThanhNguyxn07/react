@@ -427,6 +427,12 @@ export type DebugChannel = {
   callback: DebugChannelCallback | null,
 };
 
+type QueuedListeners = {
+  listeners: Array<InitializationReference | (any => mixed)>,
+  value: any,
+  chunk: null | InitializedChunk<any>,
+};
+
 type Response = {
   _bundlerConfig: ServerConsumerModuleMap,
   _serverReferenceConfig: null | ServerManifest,
@@ -436,6 +442,8 @@ type Response = {
   _nonce: ?string,
   _chunks: Map<number, SomeChunk<any>>,
   _handlers: WeakMap<SomeChunk<any>, InitializationHandler>,
+  _queuedListeners: null | Array<QueuedListeners>,
+  _isFlushing: boolean,
   _stringDecoder: StringDecoder,
   _closed: boolean,
   _closedReason: mixed,
@@ -741,11 +749,48 @@ function processChunkDebugInfo<T>(
   moveDebugInfoFromChunkToInnerValue(chunk, value);
 }
 
+// Waking a chunk can initialize another chunk, which is woken too. A wake
+// that starts while another one is running is queued, and the outer one runs
+// it when it is done with its own listeners. A long chain of chunks that each
+// wait for the next would overflow the stack otherwise.
 function wakeChunk<T>(
   response: Response,
   listeners: Array<InitializationReference | (T => mixed)>,
   value: T,
   // Null if the chunk failed. The error is then in `value`.
+  chunk: null | InitializedChunk<T>,
+): void {
+  if (response._isFlushing) {
+    const queued = response._queuedListeners;
+    if (queued === null) {
+      response._queuedListeners = [{listeners, value, chunk}];
+    } else {
+      queued.push({listeners, value, chunk});
+    }
+    return;
+  }
+  response._isFlushing = true;
+  try {
+    notifyListeners(response, listeners, value, chunk);
+    // Notifying the listeners can queue more.
+    for (let i = 0; ; i++) {
+      const queued = response._queuedListeners;
+      if (queued === null || i === queued.length) {
+        break;
+      }
+      const next = queued[i];
+      notifyListeners(response, next.listeners, next.value, next.chunk);
+    }
+  } finally {
+    response._queuedListeners = null;
+    response._isFlushing = false;
+  }
+}
+
+function notifyListeners<T>(
+  response: Response,
+  listeners: Array<InitializationReference | (T => mixed)>,
+  value: T,
   chunk: null | InitializedChunk<T>,
 ): void {
   for (let i = 0; i < listeners.length; i++) {
@@ -3555,6 +3600,8 @@ function ResponseInstance(
   this._nonce = nonce;
   this._chunks = chunks;
   this._handlers = new WeakMap();
+  this._queuedListeners = null;
+  this._isFlushing = false;
   // Preserve a leading U+FEFF instead of consuming it as an encoding signature.
   this._stringDecoder = createStringDecoder(true);
   this._closed = false;
