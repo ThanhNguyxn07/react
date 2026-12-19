@@ -435,6 +435,7 @@ type Response = {
   _encodeFormAction: void | EncodeFormActionCallback,
   _nonce: ?string,
   _chunks: Map<number, SomeChunk<any>>,
+  _handlers: WeakMap<SomeChunk<any>, InitializationHandler>,
   _stringDecoder: StringDecoder,
   _closed: boolean,
   _closedReason: mixed,
@@ -1272,7 +1273,7 @@ function completeChunkInitialization<T>(
     // The whole model can be one reference that is not fulfilled yet. Its
     // value then arrives through that reference.
     handler.value = isUnfulfilledReference(value) ? null : value;
-    handler.chunk = cyclicChunk;
+    registerHandler(response, handler, cyclicChunk);
   }
 
   const listeners = cyclicChunk.value;
@@ -1349,6 +1350,9 @@ function completeChunkInitialization<T>(
     // stays BLOCKED, with the deferred listeners queued on it, until the last
     // of those resolves.
     return;
+  }
+  if (handler !== null) {
+    unregisterHandler(response, handler);
   }
   initializeBlockedChunk(response, cyclicChunk, value, null);
 }
@@ -1909,7 +1913,7 @@ function createElement(
       const blockedChunk: BlockedChunk<React$Element<any>> =
         createBlockedChunk(response);
       handler.value = element;
-      handler.chunk = blockedChunk;
+      registerHandler(response, handler, blockedChunk);
       const lazyNode = createLazyChunkWrapper(blockedChunk, validated);
       if (__DEV__) {
         // After we have initialized any blocked references, initialize stack etc.
@@ -2088,6 +2092,7 @@ function initializeChunkIfUnblocked(
   // `handler.reason` is the controller of a stream whose chunk was blocked on
   // its debug info, and null otherwise. It becomes the initialized chunk's
   // `reason` either way.
+  unregisterHandler(response, handler);
   initializeBlockedChunk(response, chunk, handler.value, handler.reason);
 }
 
@@ -2490,6 +2495,7 @@ function rejectReference(
   if (chunk === null || chunk.status !== BLOCKED) {
     return;
   }
+  unregisterHandler(response, handler);
 
   if (__DEV__) {
     if (
@@ -2570,6 +2576,25 @@ function waitForReference<T>(
   }
   // The slot holds the reference until it is fulfilled.
   return reference as any;
+}
+
+function registerHandler(
+  response: Response,
+  handler: InitializationHandler,
+  chunk: BlockedChunk<any>,
+): void {
+  handler.chunk = chunk;
+  response._handlers.set(chunk, handler);
+}
+
+function unregisterHandler(
+  response: Response,
+  handler: InitializationHandler,
+): void {
+  const chunk = handler.chunk;
+  if (chunk !== null) {
+    response._handlers.delete(chunk);
+  }
 }
 
 function addDependency(): InitializationHandler {
@@ -3533,6 +3558,7 @@ function ResponseInstance(
   this._encodeFormAction = encodeFormAction;
   this._nonce = nonce;
   this._chunks = chunks;
+  this._handlers = new WeakMap();
   // Preserve a leading U+FEFF instead of consuming it as an encoding signature.
   this._stringDecoder = createStringDecoder(true);
   this._closed = false;
@@ -4053,7 +4079,7 @@ function resolveStream<T: ReadableStream | $AsyncIterable<any, any, void>>(
             // Leave blocked until we can resolve all the debug info.
             initializingHandler.value = stream;
             initializingHandler.reason = controller;
-            initializingHandler.chunk = cyclicChunk;
+            registerHandler(response, initializingHandler, cyclicChunk);
             return;
           }
         }
