@@ -1058,6 +1058,8 @@ type InitializationReference = {
   path: Array<string>,
   // The chunk the reference waits for.
   chunk: SomeChunk<any>,
+  // Whether the handler has stopped waiting for this reference.
+  released: boolean,
   // If the path reached a slot that is not fulfilled yet, the reference waits
   // for that slot. `pathIndex` is where to continue in `path`.
   pathIndex: number,
@@ -2108,6 +2110,16 @@ function isElementFields(parentObject: Object): boolean {
   );
 }
 
+function releaseReference(
+  response: Response,
+  reference: InitializationReference,
+): void {
+  reference.released = true;
+  const handler = reference.handler;
+  handler.deps--;
+  initializeChunkIfUnblocked(response, handler);
+}
+
 function addSlotListener(
   slot: InitializationReference,
   reference: InitializationReference,
@@ -2260,9 +2272,7 @@ function fulfillReference(
     rejectReference(response, reference.handler, error);
     return;
   }
-
-  handler.deps--;
-  initializeChunkIfUnblocked(response, handler);
+  releaseReference(response, reference);
 }
 
 function constructReference(
@@ -2279,9 +2289,7 @@ function constructReference(
     reference,
     reference.map(response, input, reference.parentObject, reference.key),
   );
-  const handler = reference.handler;
-  handler.deps--;
-  initializeChunkIfUnblocked(response, handler);
+  releaseReference(response, reference);
 }
 
 function waitForInputSlots(
@@ -2592,6 +2600,7 @@ function createInitializationReference<T>(
     map,
     path,
     chunk,
+    released: false,
     pathIndex: 0,
     listeners: null,
     input: null,
