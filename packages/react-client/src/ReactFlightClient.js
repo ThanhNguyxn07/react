@@ -433,6 +433,11 @@ type QueuedListeners = {
   chunk: null | InitializedChunk<any>,
 };
 
+type QueuedReference = {
+  reference: InitializationReference,
+  value: any,
+};
+
 type Response = {
   _bundlerConfig: ServerConsumerModuleMap,
   _serverReferenceConfig: null | ServerManifest,
@@ -444,6 +449,8 @@ type Response = {
   _handlers: WeakMap<SomeChunk<any>, InitializationHandler>,
   _queuedListeners: null | Array<QueuedListeners>,
   _isFlushing: boolean,
+  _queuedReferences: null | Array<QueuedReference>,
+  _isContinuingReferences: boolean,
   _stringDecoder: StringDecoder,
   _closed: boolean,
   _closedReason: mixed,
@@ -2500,7 +2507,42 @@ function fulfillReferenceSlot(
   }
 }
 
+// Continuing one reference can let another one continue. One that is ready
+// while another is being continued is queued, and the outer call continues it
+// afterwards. A long chain of references that each wait for the slot of the
+// next would overflow the stack otherwise.
 function continueReference(
+  response: Response,
+  reference: InitializationReference,
+  value: any,
+): void {
+  if (response._isContinuingReferences) {
+    const queued = response._queuedReferences;
+    if (queued === null) {
+      response._queuedReferences = [{reference, value}];
+    } else {
+      queued.push({reference, value});
+    }
+    return;
+  }
+  response._isContinuingReferences = true;
+  try {
+    resumeReference(response, reference, value);
+    for (let i = 0; ; i++) {
+      const queued = response._queuedReferences;
+      if (queued === null || i === queued.length) {
+        break;
+      }
+      const next = queued[i];
+      resumeReference(response, next.reference, next.value);
+    }
+  } finally {
+    response._queuedReferences = null;
+    response._isContinuingReferences = false;
+  }
+}
+
+function resumeReference(
   response: Response,
   reference: InitializationReference,
   value: any,
@@ -3602,6 +3644,8 @@ function ResponseInstance(
   this._handlers = new WeakMap();
   this._queuedListeners = null;
   this._isFlushing = false;
+  this._queuedReferences = null;
+  this._isContinuingReferences = false;
   // Preserve a leading U+FEFF instead of consuming it as an encoding signature.
   this._stringDecoder = createStringDecoder(true);
   this._closed = false;
